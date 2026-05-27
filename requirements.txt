@@ -1,0 +1,7 @@
+flask>=3.0.0
+gunicorn>=22.0.0
+google-cloud-firestore>=2.16.0
+pandas>=2.2.0
+requests>=2.32.0
+vaderSentiment>=3.3.2
+google-genai>=0.3.0

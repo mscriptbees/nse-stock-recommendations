@@ -1,0 +1,20 @@
+# Local secrets — never commit
+.env
+.env.local
+*.env
+
+# Local outputs
+reports/
+data/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+
+# IDE
+.vscode/
+.idea/

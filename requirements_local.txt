@@ -1,0 +1,13 @@
+# Dependencies for running main_local.py / multibagger_local.py on your machine.
+# (Cloud Run uses requirements.txt — different file, includes gunicorn + firestore SDK.)
+
+# Required
+flask>=3.0.0
+pandas>=2.2.0
+requests>=2.32.0
+
+# Optional but recommended
+vaderSentiment>=3.3.2   # finance-tuned sentiment scoring; falls back to keyword lexicon if missing
+yfinance>=0.2.40        # fundamentals (ROE, D/E, revenue growth) for multibagger_local.py
+google-genai>=0.3.0     # Gemini LLM for sentiment + drop-reason analysis; falls back to VADER if key unset
+python-dotenv>=1.0.0    # auto-load .env file for local development
