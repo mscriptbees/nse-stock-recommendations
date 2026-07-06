@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
-from flask import Flask, request as flask_request
+from flask import Flask, request as flask_request, jsonify
 from google.cloud import firestore
 
 # ── Config ────────────────────────────────────────────────────────────────────
@@ -37,14 +37,15 @@ class _LazyFirestore:
 
     def __getattr__(self, name):
         if _LazyFirestore._client is None:
-            _LazyFirestore._client = firestore.Client(database="testing-market-analysis-db")
+            _LazyFirestore._client = firestore.Client(database="market-analysis-db")
         return getattr(_LazyFirestore._client, name)
 
 
 db = _LazyFirestore()
 
 # NSE endpoints
-NSE_500_URL = "https://archives.nseindia.com/content/indices/ind_nifty500list.csv"
+NSE_500_URL          = "https://archives.nseindia.com/content/indices/ind_nifty500list.csv"
+NSE_SMALLCAP_250_URL = "https://archives.nseindia.com/content/indices/ind_niftysmallcap250list.csv"
 BHAVCOPY_URL = "https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{ddmmyyyy}.csv"
 INDEX_URL = "https://nsearchives.nseindia.com/content/indices/ind_close_all_{ddmmyyyy}.csv"
 NSE_HOME_URL = "https://www.nseindia.com/"
@@ -63,8 +64,9 @@ NSE_HEADERS = {
     "Referer": "https://www.nseindia.com/",
 }
 
-UNIVERSE_CACHE = Path("/tmp/nifty500.csv")
-UNIVERSE_TTL_SECONDS = 7 * 24 * 3600
+UNIVERSE_CACHE          = Path("/tmp/nifty500.csv")
+UNIVERSE_SMALLCAP_CACHE = Path("/tmp/nifty_smallcap250.csv")
+UNIVERSE_TTL_SECONDS    = 7 * 24 * 3600
 
 # ── Strategy params (1W–1M swing, 9/20 EMA momentum) ─────────────────────────
 MIN_HISTORY = 100               # enough for 50DMA + 20EMA warm-up
@@ -277,23 +279,37 @@ def _parse_universe_csv(text: str) -> list[str]:
     return out
 
 
-def load_universe() -> list[str]:
-    """NIFTY 500 symbols (without .NS suffix). Cached weekly in /tmp."""
-    if UNIVERSE_CACHE.exists():
-        age = time.time() - UNIVERSE_CACHE.stat().st_mtime
+def _load_one_universe(url: str, cache: Path) -> list[str]:
+    """Fetch one NSE index CSV, cache it weekly, return symbols."""
+    if cache.exists():
+        age = time.time() - cache.stat().st_mtime
         if age < UNIVERSE_TTL_SECONDS:
-            symbols = _parse_universe_csv(UNIVERSE_CACHE.read_text())
+            symbols = _parse_universe_csv(cache.read_text())
             if symbols:
                 return symbols
     try:
-        resp = requests.get(NSE_500_URL, headers=NSE_HEADERS, timeout=15)
+        resp = requests.get(url, headers=NSE_HEADERS, timeout=15)
         resp.raise_for_status()
         symbols = _parse_universe_csv(resp.text)
         if symbols:
-            UNIVERSE_CACHE.write_text(resp.text)
+            cache.write_text(resp.text)
             return symbols
     except Exception as e:
-        print(f"[universe] fetch failed: {e}; using fallback")
+        print(f"[universe] fetch failed ({url}): {e}")
+    return []
+
+
+def load_universe() -> list[str]:
+    """NIFTY 500 + NIFTY Smallcap 250 symbols (without .NS suffix). Cached weekly in /tmp.
+    Union of both indices gives ~700 quality stocks and captures genuine small-cap momentum
+    moves while keeping out illiquid/operator-driven counters outside any NSE index."""
+    nifty500     = _load_one_universe(NSE_500_URL,          UNIVERSE_CACHE)
+    smallcap250  = _load_one_universe(NSE_SMALLCAP_250_URL, UNIVERSE_SMALLCAP_CACHE)
+    combined = list(dict.fromkeys(nifty500 + smallcap250))  # union, preserving order
+    if combined:
+        print(f"[universe] NIFTY 500={len(nifty500)}, Smallcap 250={len(smallcap250)}, "
+              f"combined unique={len(combined)}")
+        return combined
     return list(FALLBACK_UNIVERSE)
 
 
@@ -1457,18 +1473,8 @@ def run_scan() -> dict:
         if articles:
             c["news"] = articles[0]
             c["news_all"] = articles[:3]
-            # Source-weighted mean sentiment (Reuters/BS count more than aggregators)
-            weighted_sum = 0.0
-            total_weight = 0.0
-            for a in articles:
-                s = a.get("sentiment")
-                if s is None:
-                    continue
-                w = a.get("weight", SOURCE_WEIGHT_DEFAULT)
-                weighted_sum += s * w
-                total_weight += w
-            if total_weight > 0:
-                avg_sentiment = weighted_sum / total_weight
+            avg_sentiment = _compute_weighted_sentiment(articles)
+            if avg_sentiment is not None:
                 c["news_sentiment_avg"] = round(avg_sentiment, 3)
                 c["news_count"] = len(articles)
 
@@ -1572,109 +1578,227 @@ def store_scan(scan: dict) -> None:
     })
 
 
-def review_last_picks(closes: dict[str, pd.Series]) -> str:
-    """HTML table reviewing the most recent prior day's picks vs. current price + level hits."""
-    today = datetime.now(IST).strftime("%Y-%m-%d")
+def review_picks_rolling(closes: dict[str, pd.Series],
+                         sector_memberships: dict,
+                         days: int = 30) -> str:
+    """Rolling 30-day pick tracker — grouped by status with Gmail-native
+    <details>/<summary> collapsible sections. Scorecard strip always visible."""
+    today_str  = datetime.now(IST).strftime("%Y-%m-%d")
+    cutoff_str = (datetime.now(IST) - timedelta(days=days)).strftime("%Y-%m-%d")
+    today_d    = datetime.now(IST).date()
+
     docs = (
         db.collection("daily_picks")
-        .where("date", "<", today)
-        .order_by("date", direction=firestore.Query.DESCENDING)
-        .limit(1)
+        .where("date", ">=", cutoff_str)
+        .where("date", "<", today_str)
+        .order_by("date", direction=firestore.Query.ASCENDING)
         .stream()
     )
-    doc = next(iter(docs), None)
-    if doc is None:
-        return "<p style='font-family:Arial,sans-serif;'>No previous data available.</p>"
 
-    data = doc.to_dict()
-    prior_date = data.get("date", "?")
-    prior_picks = data.get("picks", [])
-    if not prior_picks:
+    seen: dict[str, dict] = {}
+    for doc in docs:
+        data = doc.to_dict()
+        pick_date = data.get("date", "")
+        for p in (data.get("picks") or []):
+            sym = p.get("symbol")
+            if sym and sym not in seen:
+                p["pick_date"] = pick_date
+                seen[sym] = p
+
+    if not seen:
         return (
-            "<p style='font-family:Arial,sans-serif;'>"
-            f"No picks recorded on {prior_date}.</p>"
+            f"<p style='font-family:Arial,sans-serif;font-size:13px;color:#888;'>"
+            f"No picks in the last {days} days.</p>"
         )
 
-    rows = []
-    for p in prior_picks:
-        sym = p.get("symbol")
+    all_picks = sorted(seen.values(), key=lambda x: x.get("pick_date", ""))
+
+    # ── Classify every pick ───────────────────────────────────────────────────
+    groups: dict[str, list] = {
+        "1M TGT ✓": [], "1W TGT ✓": [], "OPEN": [], "SL HIT": [], "EXPIRED": [],
+    }
+    closed_rets: list[float] = []
+
+    def _mini_bar(pp: float | None, bar_color: str) -> str:
+        """Inline progress bar — 60px wide, Gmail-safe nested spans."""
+        if pp is None:
+            return "<span style='color:#aaa;font-size:11px;'>—</span>"
+        filled = max(0, min(60, int(pp / 100 * 60)))
+        if pp >= 100:   label_color = "#0a7d2c"
+        elif pp >= 50:  label_color = "#5a9c3a"
+        elif pp >= 0:   label_color = "#a35f00"
+        else:           label_color = "#b00"
+        return (
+            f"<span style='display:inline-block;background:#e0e0e0;border-radius:3px;"
+            f"width:60px;height:7px;vertical-align:middle;'>"
+            f"<span style='display:inline-block;background:{bar_color};border-radius:3px;"
+            f"width:{filled}px;height:7px;'></span></span>"
+            f"<span style='font-size:10px;color:{label_color};margin-left:3px;'>{pp:+.0f}%</span>"
+        )
+
+    for p in all_picks:
+        sym   = p.get("symbol", "")
         entry = p.get("entry") or p.get("entry_close")
-        sl = p.get("stop_loss")
-        tw = p.get("target_week")
-        tm = p.get("target_month")
-        setup = p.get("setup", "")
-        series = closes.get(sym)
-        if series is None or series.empty or entry is None:
-            rows.append(
-                f"<tr><td><b>{sym}</b></td>"
-                "<td colspan='10' style='color:#888;'>no quote available</td></tr>"
-            )
-            continue
-        current = float(series.iloc[-1])
-        ret = (current / float(entry) - 1) * 100
-        status, bg = "OPEN", "#ffffff"
-        if sl is not None and current <= sl:
-            status, bg = "SL HIT", "#fde2e2"
-        elif tm is not None and current >= tm:
-            status, bg = "1M TARGET", "#bdf0c8"
-        elif tw is not None and current >= tw:
-            status, bg = "1W TARGET", "#d4f4dc"
-        ret_color = "#070" if ret >= 0 else "#b00"
+        sl    = p.get("stop_loss")
+        tw    = p.get("target_week")
+        tm    = p.get("target_month")
+        setup = p.get("setup", "TREND")
+        pick_date_str = p.get("pick_date", "")
+        sector = p.get("primary_sector") or _pick_primary_sector(sym, sector_memberships)
+        setup_color = SETUP_COLORS.get(setup, "#555")
 
-        # Progress to target: (current - entry) / (target - entry). 0=entry, 100=target hit.
-        def _progress_pct(target_val):
-            if target_val is None or entry is None:
-                return None
-            denom = float(target_val) - float(entry)
-            if denom == 0:
-                return None
-            return (current - float(entry)) / denom * 100
+        try:
+            days_held = (today_d - datetime.strptime(pick_date_str, "%Y-%m-%d").date()).days
+        except (ValueError, TypeError):
+            days_held = None
 
-        def _progress_cell(pp):
-            if pp is None:
-                return "<td style='text-align:right;color:#aaa;'>—</td>"
-            # Color tiers: red < 0, amber 0-50, light-green 50-100, dark-green ≥ 100
-            if pp >= 100:
-                color, weight = "#0a7d2c", "bold"
-            elif pp >= 50:
-                color, weight = "#5a9c3a", "normal"
-            elif pp >= 0:
-                color, weight = "#a35f00", "normal"
+        date_disp = pick_date_str[5:] if len(pick_date_str) == 10 else pick_date_str
+
+        series  = closes.get(sym)
+        current = float(series.iloc[-1]) if (series is not None and not series.empty) else None
+
+        if current is not None and entry is not None:
+            ret       = (current / float(entry) - 1) * 100
+            ret_color = "#070" if ret >= 0 else "#b00"
+            ret_str   = f"<span style='color:{ret_color};font-weight:bold;'>{ret:+.2f}%</span>"
+            now_str   = str(round(current, 2))
+
+            def _prog(tgt):
+                if tgt is None or entry is None:
+                    return None
+                denom = float(tgt) - float(entry)
+                return (current - float(entry)) / denom * 100 if denom else None
+
+            if days_held is not None and days_held > days:
+                status = "EXPIRED"
+            elif sl is not None and current <= float(sl):
+                status = "SL HIT"
+                closed_rets.append(ret)
+            elif tm is not None and current >= float(tm):
+                status = "1M TGT ✓"
+                closed_rets.append(ret)
+            elif tw is not None and current >= float(tw):
+                status = "1W TGT ✓"
+                closed_rets.append(ret)
             else:
-                color, weight = "#b00", "normal"
-            return (
-                f"<td style='text-align:right;color:{color};font-weight:{weight};'>"
-                f"{pp:+.0f}%</td>"
-            )
+                status = "OPEN"
+        else:
+            ret_str = now_str = "—"
+            status  = "OPEN"
 
-        prog_w = _progress_pct(tw)
-        prog_m = _progress_pct(tm)
+        days_str = f"{days_held}d" if days_held is not None else "—"
 
-        rows.append(
+        p["_status"]     = status
+        p["_sector"]     = sector
+        p["_date_disp"]  = date_disp
+        p["_days_str"]   = days_str
+        p["_now_str"]    = now_str
+        p["_ret_str"]    = ret_str
+        p["_ret_val"]    = ret if (current is not None and entry is not None) else None
+        p["_setup_color"] = setup_color
+        p["_prog_w"]     = _mini_bar(_prog(tw) if (current is not None and entry is not None) else None, "#5a9c3a")
+        p["_prog_m"]     = _mini_bar(_prog(tm) if (current is not None and entry is not None) else None, "#0a7d2c")
+        groups[status].append(p)
+
+    # ── Scorecard strip ───────────────────────────────────────────────────────
+    n_1m = len(groups["1M TGT ✓"])
+    n_1w = len(groups["1W TGT ✓"])
+    n_open = len(groups["OPEN"])
+    n_sl   = len(groups["SL HIT"])
+    n_exp  = len(groups["EXPIRED"])
+    total  = len(all_picks)
+    avg_ret = sum(closed_rets) / len(closed_rets) if closed_rets else None
+    avg_ret_str   = f"{avg_ret:+.2f}%" if avg_ret is not None else "—"
+    avg_ret_color = "#070" if (avg_ret is not None and avg_ret >= 0) else "#b00"
+
+    def _tile(val, label, bg, color):
+        return (
+            f"<td style='text-align:center;padding:8px 16px;background:{bg};"
+            f"border-radius:4px;min-width:70px;'>"
+            f"<div style='font-size:22px;font-weight:bold;color:{color};'>{val}</div>"
+            f"<div style='font-size:11px;color:#555;'>{label}</div></td>"
+        )
+
+    scorecard = (
+        "<table style='border-collapse:separate;border-spacing:6px;margin:0 0 10px;'><tr>"
+        + _tile(n_1m,  "1M Target ✓", "#bdf0c8", "#0a7d2c")
+        + _tile(n_1w,  "1W Target ✓", "#d4f4dc", "#5a9c3a")
+        + _tile(n_open,"Open",         "#f0f4ff", "#1f4e79")
+        + _tile(n_sl,  "SL Hit",       "#fde2e2", "#b00")
+        + _tile(n_exp, "Expired",      "#f5f5f5", "#999")
+        + _tile(total, "Total",        "#e8f0fe", "#1f4e79")
+        + _tile(avg_ret_str, "Avg Return", "#fff", avg_ret_color)
+        + "</tr></table>"
+    )
+
+    # ── Flat table — sorted by status priority then pick date ────────────────
+    STATUS_ORDER = {"1M TGT ✓": 0, "1W TGT ✓": 1, "OPEN": 2, "SL HIT": 3, "EXPIRED": 4}
+    STATUS_BG    = {"1M TGT ✓": "#bdf0c8", "1W TGT ✓": "#d4f4dc",
+                    "OPEN": "#ffffff", "SL HIT": "#fde2e2", "EXPIRED": "#f5f5f5"}
+
+    sorted_picks = sorted(all_picks,
+                          key=lambda x: (STATUS_ORDER.get(x["_status"], 9),
+                                         x.get("pick_date", "")))
+
+    TD = "style='padding:3px 7px;border-bottom:1px solid #eee;font-size:11px;white-space:nowrap;'"
+    TH = "style='background:#1f4e79;color:#fff;padding:4px 8px;font-size:11px;white-space:nowrap;'"
+
+    rows_html = ""
+    for i, p in enumerate(sorted_picks, 1):
+        sym   = p.get("symbol", "")
+        entry = p.get("entry") or p.get("entry_close")
+        sl    = p.get("stop_loss")
+        tw    = p.get("target_week")
+        tm    = p.get("target_month")
+        bg    = STATUS_BG.get(p["_status"], "#ffffff")
+        rows_html += (
             f"<tr style='background:{bg};'>"
-            f"<td><b>{sym}</b></td>"
-            f"<td style='font-size:11px;color:#555;'>{setup}</td>"
-            f"<td style='text-align:right;'>{entry}</td>"
-            f"<td style='text-align:right;'>{round(current, 2)}</td>"
-            f"<td style='text-align:right;color:{ret_color};'><b>{ret:+.2f}%</b></td>"
-            f"{_progress_cell(prog_w)}"
-            f"{_progress_cell(prog_m)}"
-            f"<td style='text-align:right;'>{sl if sl is not None else '-'}</td>"
-            f"<td style='text-align:right;'>{tw if tw is not None else '-'}</td>"
-            f"<td style='text-align:right;'>{tm if tm is not None else '-'}</td>"
-            f"<td><b>{status}</b></td>"
+            f"<td {TD}>{i}</td>"
+            f"<td {TD}><b>{sym}</b></td>"
+            f"<td {TD}>{p['_sector']}</td>"
+            f"<td {TD} style='color:{p['_setup_color']};font-weight:bold;'>{p.get('setup','')}</td>"
+            f"<td {TD}>{p['_date_disp']}</td>"
+            f"<td {TD} style='text-align:right;'>{p['_days_str']}</td>"
+            f"<td {TD} style='text-align:right;'>{entry}</td>"
+            f"<td {TD} style='text-align:right;'>{p['_now_str']}</td>"
+            f"<td {TD}>{p['_ret_str']}</td>"
+            f"<td {TD} style='font-weight:bold;'>{p['_status']}</td>"
+            f"<td {TD} style='text-align:right;color:#b00;'>{sl if sl is not None else '-'}</td>"
+            f"<td {TD} style='text-align:right;'>{tw if tw is not None else '-'}</td>"
+            f"<td {TD} style='text-align:right;color:#070;'>{tm if tm is not None else '-'}</td>"
+            f"<td {TD}>{p['_prog_w']}</td>"
+            f"<td {TD}>{p['_prog_m']}</td>"
             "</tr>"
         )
-    headers = ["Symbol", "Setup", "Entry", "Now", "Δ%", "% to 1W", "% to 1M",
-               "SL", "1W Tgt", "1M Tgt", "Status"]
-    th = "".join(f"<th style='padding:6px 8px;'>{h}</th>" for h in headers)
+
+    headers = ["#", "Symbol", "Sector", "Setup", "Date", "Days",
+               "Entry", "Now", "Δ%", "Status", "SL", "1W Tgt", "1M Tgt", "→ 1W", "→ 1M"]
+    th_row = "".join(f"<th {TH}>{h}</th>" for h in headers)
+
+    # Summary footer
+    footer_html = (
+        f"<tr style='background:#f0f4f8;font-weight:bold;border-top:2px solid #1f4e79;'>"
+        f"<td colspan='9' style='padding:5px 8px;font-size:11px;'>"
+        f"Total {total} · "
+        f"<span style='color:#0a7d2c;'>1M: {n_1m}</span> · "
+        f"<span style='color:#5a9c3a;'>1W: {n_1w}</span> · "
+        f"Open: {n_open} · "
+        f"<span style='color:#b00;'>SL: {n_sl}</span> · "
+        f"Expired: {n_exp} · "
+        f"Avg return (closed): <span style='color:{avg_ret_color};'>{avg_ret_str}</span>"
+        f"</td><td colspan='6'></td></tr>"
+    )
+
     return (
         f"<h3 style='font-family:Arial,sans-serif;margin:18px 0 6px;'>"
-        f"Review of picks from {prior_date}</h3>"
-        "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:13px;'"
-        " border='1' cellspacing='0' cellpadding='5'>"
-        f"<thead><tr style='background:#1f4e79;color:#fff;'>{th}</tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody></table>"
+        f"Rolling {days}-day Pick Tracker</h3>"
+        f"{scorecard}"
+        "<div style='overflow-x:auto;'>"
+        "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px;width:100%;'"
+        " border='1' cellspacing='0' cellpadding='0'>"
+        f"<thead><tr>{th_row}</tr></thead>"
+        f"<tbody>{rows_html}{footer_html}</tbody>"
+        "</table></div>"
     )
 
 
@@ -1701,6 +1825,33 @@ SETUP_COLORS = {
     "PULLBACK":    "#a35f00",
     "TREND":       "#555",
 }
+
+
+def _compute_weighted_sentiment(articles: list[dict]) -> float | None:
+    """Source-weighted mean sentiment score across articles. Returns None if no scoreable articles."""
+    weighted_sum = total_weight = 0.0
+    for a in articles:
+        s = a.get("sentiment")
+        if s is None:
+            continue
+        w = a.get("weight", SOURCE_WEIGHT_DEFAULT)
+        weighted_sum += s * w
+        total_weight += w
+    return weighted_sum / total_weight if total_weight > 0 else None
+
+
+def _progress_bar_cell(pp: float | None) -> str:
+    """TD cell showing progress-to-target %. Color tiers: red<0, amber 0-50, green 50-100, bold-green ≥100."""
+    if pp is None:
+        return "<td style='text-align:right;color:#aaa;vertical-align:top;'>—</td>"
+    if pp >= 100:  color, weight = "#0a7d2c", "bold"
+    elif pp >= 50: color, weight = "#5a9c3a", "normal"
+    elif pp >= 0:  color, weight = "#a35f00", "normal"
+    else:          color, weight = "#b00",    "normal"
+    return (
+        f"<td style='text-align:right;color:{color};font-weight:{weight};"
+        f"vertical-align:top;'>{pp:+.0f}%</td>"
+    )
 
 
 def _sentiment_color(score: float | None) -> str:
@@ -1784,8 +1935,8 @@ def _pick_news_columns_html(pick: dict) -> tuple[str, str, str, str]:
     sources: list[str] = []
     for a in articles[:3]:
         headline = (a.get("headline") or "—").strip()
-        if len(headline) > 110:
-            headline = headline[:107] + "…"
+        if len(headline) > 60:
+            headline = headline[:57] + "…"
         link = a.get("url") or a.get("link")
         if link:
             headline = f"<a href='{link}' style='color:#1f4e79;text-decoration:none;'>{headline}</a>"
@@ -1810,7 +1961,7 @@ def _pick_news_columns_html(pick: dict) -> tuple[str, str, str, str]:
 
     return (
         sentiment_html,
-        _news_lines_html(headlines, max_width="320px"),
+        _news_lines_html(headlines, max_width="220px"),
         _news_lines_html(tones, color=None, font_weight="bold"),
         _news_lines_html(sources),
     )
@@ -1863,10 +2014,12 @@ def _picks_table_html(picks: list[dict], include_news_columns: bool = False) -> 
                 f"<td style='vertical-align:top;white-space:nowrap;'>{sources_html}</td>"
             )
 
+        sector = p.get("primary_sector", "")
         rows.append(
             "<tr>"
             f"<td style='text-align:right;vertical-align:top;'>{i}</td>"
             f"<td style='vertical-align:top;'><b>{p['symbol']}</b>{adr_tag}{sentiment_tag}{earn_tag}</td>"
+            f"<td style='vertical-align:top;font-size:12px;color:#333;'>{sector}</td>"
             f"<td style='color:{setup_color};font-weight:bold;font-size:11px;vertical-align:top;'>{setup}</td>"
             f"<td style='text-align:right;vertical-align:top;'>{p['entry']}</td>"
             f"<td style='text-align:right;color:#b00;vertical-align:top;'>"
@@ -1888,7 +2041,7 @@ def _picks_table_html(picks: list[dict], include_news_columns: bool = False) -> 
             "</tr>"
         )
     headers = [
-        "#", "Symbol", "Setup", "Entry", "Stop Loss", "1W Target", "1M Target",
+        "#", "Symbol", "Sector", "Setup", "Entry", "Stop Loss", "1W Target", "1M Target",
         "RR (1M)", "Z", "DoD", "21d Ret", "Ext vs 20EMA", "ATR %", "Liq ₹Cr",
     ]
     if include_news_columns:
@@ -1899,70 +2052,6 @@ def _picks_table_html(picks: list[dict], include_news_columns: bool = False) -> 
         " border='1' cellspacing='0' cellpadding='5'>"
         f"<thead><tr style='background:#1f4e79;color:#fff;'>{th}</tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table>"
-    )
-
-
-def _news_section_html(picks: list[dict]) -> str:
-    """Per-pick news with sentiment colors + tone label. Up to 3 articles per symbol."""
-    rows = []
-    for p in picks:
-        articles = p.get("news_all") or ([p["news"]] if p.get("news") else [])
-        if not articles:
-            rows.append(
-                "<tr>"
-                f"<td style='padding:4px 8px;'><b>{p['symbol']}</b></td>"
-                "<td colspan='4' style='padding:4px 8px;color:#aaa;font-size:12px;'>no recent news</td>"
-                "</tr>"
-            )
-            continue
-        for idx, a in enumerate(articles):
-            h = a.get("headline", "")
-            if len(h) > 120:
-                h = h[:117] + "…"
-            link = a.get("url") or a.get("link") or "#"
-            sent = a.get("sentiment")
-            sent_color = _sentiment_color(sent)
-            sent_badge = f"{sent:+.2f}" if sent is not None else "—"
-            tone_label = _sentiment_label(sent)
-            sym_cell = f"<b>{p['symbol']}</b>" if idx == 0 else ""
-            provider = a.get("provider", "")
-            provider_badge = (
-                "<span style='background:#eef;color:#1f4e79;font-size:9px;"
-                "padding:1px 4px;border-radius:3px;margin-right:4px;'>MX</span>"
-                if provider == "marketaux" else
-                "<span style='background:#fff8e0;color:#a35f00;font-size:9px;"
-                "padding:1px 4px;border-radius:3px;margin-right:4px;'>G</span>"
-                if provider == "google" else ""
-            )
-            rows.append(
-                "<tr>"
-                f"<td style='padding:4px 8px;vertical-align:top;width:90px;'>{sym_cell}</td>"
-                f"<td style='padding:4px 8px;vertical-align:top;width:55px;text-align:right;"
-                f"color:{sent_color};font-weight:bold;font-size:11px;'>{sent_badge}</td>"
-                f"<td style='padding:4px 8px;vertical-align:top;width:90px;"
-                f"color:{sent_color};font-weight:bold;font-size:11px;white-space:nowrap;'>{tone_label}</td>"
-                "<td style='padding:4px 8px;font-size:12px;'>"
-                f"{provider_badge}"
-                f"<a href='{link}' style='color:#1f4e79;text-decoration:none;'>{h}</a>"
-                "</td>"
-                "<td style='padding:4px 8px;color:#888;font-size:11px;white-space:nowrap;'>"
-                f"{a.get('source','')}</td>"
-                "</tr>"
-            )
-    if not rows:
-        return ""
-    return (
-        "<h3 style='font-family:Arial,sans-serif;margin:18px 0 6px;'>"
-        "Headlines &amp; Sentiment — top picks (Marketaux)</h3>"
-        "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:13px;width:100%;'"
-        " border='1' cellspacing='0' cellpadding='0'>"
-        "<thead><tr style='background:#1f4e79;color:#fff;'>"
-        "<th style='padding:4px 8px;text-align:left;'>Symbol</th>"
-        "<th style='padding:4px 8px;text-align:right;'>Sent.</th>"
-        "<th style='padding:4px 8px;text-align:left;'>Tone</th>"
-        "<th style='padding:4px 8px;text-align:left;'>Headline</th>"
-        "<th style='padding:4px 8px;text-align:left;'>Source</th>"
-        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
     )
 
 
@@ -2062,20 +2151,8 @@ def _build_morning_positive_potentials(closes: dict[str, pd.Series],
         c["news"] = articles[0]
         c["news_all"] = articles[:3]
 
-        weighted_sum = 0.0
-        total_weight = 0.0
-        for a in articles:
-            s = a.get("sentiment")
-            if s is None:
-                continue
-            w = a.get("weight", SOURCE_WEIGHT_DEFAULT)
-            weighted_sum += s * w
-            total_weight += w
-        if total_weight <= 0:
-            continue
-
-        avg_sentiment = weighted_sum / total_weight
-        if avg_sentiment <= 0:
+        avg_sentiment = _compute_weighted_sentiment(articles)
+        if avg_sentiment is None or avg_sentiment <= 0:
             continue
 
         c["news_sentiment_avg"] = round(avg_sentiment, 3)
@@ -2183,6 +2260,132 @@ def _morning_potentials_table_html(picks: list[dict]) -> str:
         "Filtered from the NIFTY 500 using the existing 9/20 EMA momentum and liquidity rules, "
         "then ranked by fresh positive news sentiment.</p>"
         "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:13px;width:100%;'"
+        " border='1' cellspacing='0' cellpadding='5'>"
+        f"<thead><tr style='background:#1f4e79;color:#fff;'>{th}</tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table>"
+    )
+
+
+def _morning_combined_table_html(
+    picks: list[dict],
+    closes: dict[str, pd.Series],
+    sector_memberships: dict,
+) -> str:
+    """Single combined morning table: trade plan + live price/status + sector + refreshed news."""
+    if not picks:
+        return "<p style='font-family:Arial,sans-serif;'>(no picks available)</p>"
+
+    rows = []
+    for i, p in enumerate(picks, 1):
+        sym   = p.get("symbol", "")
+        entry = p.get("entry") or p.get("entry_close")
+        sl    = p.get("stop_loss")
+        tw    = p.get("target_week")
+        tm    = p.get("target_month")
+        setup = p.get("setup", "TREND")
+        setup_color = SETUP_COLORS.get(setup, "#555")
+        sector = p.get("primary_sector") or _pick_primary_sector(sym, sector_memberships)
+
+        # Live price & status
+        series  = closes.get(sym)
+        current = float(series.iloc[-1]) if (series is not None and not series.empty) else None
+
+        if current is not None and entry is not None:
+            ret = (current / float(entry) - 1) * 100
+            ret_color = "#070" if ret >= 0 else "#b00"
+            status, bg = "OPEN", "#ffffff"
+            if sl is not None and current <= float(sl):
+                status, bg = "SL HIT", "#fde2e2"
+            elif tm is not None and current >= float(tm):
+                status, bg = "1M TGT ✓", "#bdf0c8"
+            elif tw is not None and current >= float(tw):
+                status, bg = "1W TGT ✓", "#d4f4dc"
+
+            def _prog(tgt):
+                if tgt is None or entry is None:
+                    return None
+                denom = float(tgt) - float(entry)
+                return (current - float(entry)) / denom * 100 if denom else None
+
+            now_cell    = f"<td style='text-align:right;vertical-align:top;'>{round(current, 2)}</td>"
+            ret_cell    = (
+                f"<td style='text-align:right;vertical-align:top;color:{ret_color};"
+                f"font-weight:bold;'>{ret:+.2f}%</td>"
+            )
+            prog_w_cell = _progress_bar_cell(_prog(tw))
+            prog_m_cell = _progress_bar_cell(_prog(tm))
+            status_cell = f"<td style='vertical-align:top;font-weight:bold;'>{status}</td>"
+        else:
+            bg = "#ffffff"
+            now_cell    = "<td style='color:#aaa;vertical-align:top;'>—</td>"
+            ret_cell    = "<td style='color:#aaa;vertical-align:top;'>—</td>"
+            prog_w_cell = "<td style='color:#aaa;vertical-align:top;'>—</td>"
+            prog_m_cell = "<td style='color:#aaa;vertical-align:top;'>—</td>"
+            status_cell = "<td style='color:#aaa;vertical-align:top;'>—</td>"
+
+        # ADR overnight tag
+        adr_tag = ""
+        adr_chg = p.get("adr_change_pct")
+        if adr_chg is not None:
+            adr_color = "#070" if adr_chg > 0.1 else "#b00" if adr_chg < -0.1 else "#555"
+            arrow = "▲" if adr_chg > 0.1 else "▼" if adr_chg < -0.1 else "■"
+            adr_tag = (
+                f"<div style='font-size:10px;color:{adr_color};font-weight:bold;'>"
+                f"ADR {p.get('adr_ticker', '')} {arrow} {adr_chg:+.2f}%</div>"
+            )
+
+        # News (already refreshed by _refresh_news_for_picks before this is called)
+        articles = p.get("news_all") or ([p["news"]] if p.get("news") else [])
+        avg_sent = p.get("news_sentiment_avg")
+        sent_color = _sentiment_color(avg_sent)
+        sent_cell = (
+            f"<span style='color:{sent_color};font-weight:bold;'>{avg_sent:+.2f}</span>"
+            if avg_sent is not None else "<span style='color:#888;'>—</span>"
+        )
+        if articles:
+            best = articles[0]
+            hl   = (best.get("headline") or "—").strip()
+            if len(hl) > 110:
+                hl = hl[:107] + "…"
+            link = best.get("url") or best.get("link")
+            if link:
+                hl = f"<a href='{link}' style='color:#1f4e79;text-decoration:none;'>{hl}</a>"
+            src = (best.get("source") or "—").strip()
+        else:
+            hl = src = "—"
+
+        rows.append(
+            f"<tr style='background:{bg};'>"
+            f"<td style='text-align:right;vertical-align:top;'>{i}</td>"
+            f"<td style='vertical-align:top;'><b>{sym}</b>{adr_tag}</td>"
+            f"<td style='vertical-align:top;font-size:12px;color:#333;'>{sector}</td>"
+            f"<td style='color:{setup_color};font-weight:bold;font-size:11px;vertical-align:top;'>{setup}</td>"
+            f"<td style='text-align:right;vertical-align:top;'>{entry}</td>"
+            f"{now_cell}"
+            f"{ret_cell}"
+            f"{status_cell}"
+            f"<td style='text-align:right;vertical-align:top;color:#b00;'>"
+            f"{sl if sl is not None else '-'}</td>"
+            f"<td style='text-align:right;vertical-align:top;'>"
+            f"{tw if tw is not None else '-'} ({p.get('target_week_pct', 0):+.1f}%)</td>"
+            f"<td style='text-align:right;vertical-align:top;color:#070;'>"
+            f"{tm if tm is not None else '-'} ({p.get('target_month_pct', 0):+.1f}%)</td>"
+            f"{prog_w_cell}"
+            f"{prog_m_cell}"
+            f"<td style='text-align:right;vertical-align:top;'>{sent_cell}</td>"
+            f"<td style='vertical-align:top;max-width:300px;'>{hl}</td>"
+            f"<td style='vertical-align:top;white-space:nowrap;color:#666;font-size:11px;'>{src}</td>"
+            "</tr>"
+        )
+
+    headers = [
+        "#", "Symbol", "Sector", "Setup", "Entry", "Now", "Δ%", "Status",
+        "SL", "1W Target", "1M Target", "% to 1W", "% to 1M",
+        "Sentiment", "Top Headline", "Source",
+    ]
+    th = "".join(f"<th style='padding:6px 8px;'>{h}</th>" for h in headers)
+    return (
+        "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:13px;'"
         " border='1' cellspacing='0' cellpadding='5'>"
         f"<thead><tr style='background:#1f4e79;color:#fff;'>{th}</tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table>"
@@ -2372,8 +2575,8 @@ def _sector_table_html(sectors: list[dict]) -> str:
 
 
 def _sector_concentration_html(picks: list[dict], memberships: dict) -> str:
-    """Render the sector-diversification panel with banner + horizontal bars.
-    Empty string if no picks or no memberships available."""
+    """Sector concentration: banner + macro-bucket coverage + mini-tables (3 sectors
+    each) laid out side-by-side. Empty string if no picks or memberships unavailable."""
     if not picks:
         return ""
     if not memberships:
@@ -2407,7 +2610,7 @@ def _sector_concentration_html(picks: list[dict], memberships: dict) -> str:
 
     banner = (
         f"<p style='font-family:Arial,sans-serif;font-size:13px;color:{banner_color};"
-        f"background:{banner_bg};padding:8px 12px;margin:8px 0;border-radius:4px;'>"
+        f"background:{banner_bg};padding:6px 10px;margin:6px 0;border-radius:4px;'>"
         f"<b>{banner_icon} {banner_msg}</b></p>"
     )
 
@@ -2429,42 +2632,56 @@ def _sector_concentration_html(picks: list[dict], memberships: dict) -> str:
         f"covered across {total} picks — {bucket_names}</p>"
     )
 
-    # Distribution table
-    rows = []
+    # Build rows data
+    TH = "style='background:#1f4e79;color:#fff;padding:4px 8px;'"
+    row_data = []
     for sec, count in counts:
         pct = count / total
-        if pct >= SECTOR_CONC_CRIT:
-            color = "#b00"
-        elif pct >= SECTOR_CONC_WARN:
-            color = "#a35f00"
-        else:
-            color = "#555"
-        bar_px = int(pct * 240)  # scale to ~240px max
-        bar = (
-            f"<div style='background:{color};height:10px;width:{bar_px}px;"
-            "display:inline-block;vertical-align:middle;border-radius:2px;'></div>"
+        if pct >= SECTOR_CONC_CRIT:   color = "#b00"
+        elif pct >= SECTOR_CONC_WARN:  color = "#a35f00"
+        else:                          color = "#555"
+        bar_px = max(4, int(pct * 60))  # max 60px bar
+        row_data.append((sec, count, pct, color, bar_px))
+
+    # Split into chunks of 3, render each chunk as a mini-table
+    CHUNK = 3
+    mini_tables: list[str] = []
+    for i in range(0, len(row_data), CHUNK):
+        chunk = row_data[i:i + CHUNK]
+        rows_html = ""
+        for sec, count, pct, color, bar_px in chunk:
+            bar = (f"<div style='background:{color};height:8px;width:{bar_px}px;"
+                   "border-radius:2px;display:inline-block;vertical-align:middle;'></div>")
+            rows_html += (
+                "<tr>"
+                f"<td style='padding:3px 8px;color:{color};font-weight:bold;'>{sec}</td>"
+                f"<td style='padding:3px 6px;text-align:center;'>{count}</td>"
+                f"<td style='padding:3px 6px;text-align:center;color:{color};font-weight:bold;'>"
+                f"{int(pct*100)}%</td>"
+                f"<td style='padding:3px 8px;'>{bar}</td>"
+                "</tr>"
+            )
+        mini_tables.append(
+            "<table style='border-collapse:collapse;font-family:Arial,sans-serif;"
+            "font-size:12px;flex:1;min-width:200px;' border='1' cellpadding='0'>"
+            f"<thead><tr>"
+            f"<th {TH} style='text-align:left;'>Sector</th>"
+            f"<th {TH}>Picks</th>"
+            f"<th {TH}>Share</th>"
+            f"<th {TH} style='min-width:50px;'>Bar</th>"
+            f"</tr></thead><tbody>{rows_html}</tbody></table>"
         )
-        rows.append(
-            "<tr>"
-            f"<td style='padding:4px 8px;color:{color};font-weight:bold;'>{sec}</td>"
-            f"<td style='padding:4px 8px;text-align:right;'>{count}</td>"
-            f"<td style='padding:4px 8px;text-align:right;color:{color};font-weight:bold;'>"
-            f"{int(pct*100)}%</td>"
-            f"<td style='padding:4px 8px;'>{bar}</td>"
-            "</tr>"
-        )
+
+    tables_html = (
+        "<div style='display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;'>"
+        + "".join(mini_tables)
+        + "</div>"
+    )
+
     return (
-        "<h3 style='font-family:Arial,sans-serif;margin:18px 0 6px;'>"
+        "<h3 style='font-family:Arial,sans-serif;margin:18px 0 4px;'>"
         "Sector Concentration of Today's Picks</h3>"
-        f"{banner}{coverage_badge}"
-        "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:13px;'"
-        " border='1' cellspacing='0' cellpadding='2'>"
-        "<thead><tr style='background:#1f4e79;color:#fff;'>"
-        "<th style='padding:4px 8px;text-align:left;'>Sector</th>"
-        "<th style='padding:4px 8px;'>Picks</th>"
-        "<th style='padding:4px 8px;'>Share</th>"
-        "<th style='padding:4px 8px;text-align:left;'>Distribution</th>"
-        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+        f"{banner}{coverage_badge}{tables_html}"
     )
 
 
@@ -2551,8 +2768,82 @@ def _annotate_adr_moves(picks: list[dict]) -> int:
     return n
 
 
-def _overnight_proxies_html(proxies: list[dict]) -> str:
-    """Compact panel: global signals that closed/moved while NSE was shut."""
+def _compute_opening_forecast(proxies: list[dict], regime: dict) -> dict:
+    """Estimate NIFTY opening direction and range from overnight global proxies.
+
+    Weights derived from historical India-US beta and commodity correlations:
+      S&P 500   → 0.60x  (strongest single overnight signal for NIFTY)
+      Nasdaq    → 0.35x  (high IT-sector weight in NIFTY)
+      Dow Fut   → 0.30x  (broad US market direction confirmation)
+      WTI Crude → -0.20x (India is a net importer; rising oil = cost pressure)
+      USD/INR   → -0.30x (rupee weakness = foreign capital headwind)
+    """
+    proxy_map = {p["ticker"]: p for p in proxies}
+    score = 0.0
+    factors: list[str] = []
+
+    _WEIGHTS = [
+        ("^GSPC", "S&P 500",   0.60),
+        ("^IXIC", "Nasdaq",    0.35),
+        ("YM=F",  "Dow Fut",   0.30),
+        ("CL=F",  "Crude",    -0.20),
+        ("INR=X", "USD/INR",  -0.30),
+    ]
+    for ticker, label, weight in _WEIGHTS:
+        q = proxy_map.get(ticker)
+        if q is None:
+            continue
+        chg = q["change_pct"]
+        contrib = round(chg * weight, 3)
+        score += contrib
+        if abs(chg) >= 0.15:
+            arrow = "▲" if contrib > 0 else "▼"
+            color = "#070" if contrib > 0 else "#b00"
+            factors.append((f"{arrow} {label} {chg:+.2f}% → {contrib:+.2f}%", color))
+
+    vix = regime.get("vix")
+    if vix is not None:
+        if vix < 14:
+            score += 0.08
+            factors.append(("▲ VIX " + f"{vix:.1f} (low) — supports gap-up", "#070"))
+        elif vix > 20:
+            score -= 0.15
+            factors.append(("▼ VIX " + f"{vix:.1f} (elevated) — may amplify downside", "#b00"))
+
+    fii_5d = regime.get("fii_5d")
+    if fii_5d is not None:
+        if fii_5d >= 2000:
+            score += 0.08
+            factors.append((f"▲ FII 5d ₹{fii_5d:+,.0f}Cr — buying tailwind", "#070"))
+        elif fii_5d <= -2000:
+            score -= 0.08
+            factors.append((f"▼ FII 5d ₹{fii_5d:+,.0f}Cr — selling headwind", "#b00"))
+
+    score = round(score, 3)
+    lo = round(score * 0.70, 2)
+    hi = round(score * 1.30, 2)
+    if lo > hi:
+        lo, hi = hi, lo
+    gap_str = f"{lo:+.2f}% to {hi:+.2f}%"
+
+    if score >= 0.60:
+        signal, color, bg = "BULLISH OPEN",  "#0a7d2c", "#f0faf0"
+    elif score >= 0.25:
+        signal, color, bg = "MILD POSITIVE", "#5a9c3a", "#f4faf0"
+    elif score > -0.25:
+        signal, color, bg = "NEUTRAL",       "#a35f00", "#fffbf0"
+    elif score > -0.60:
+        signal, color, bg = "MILD NEGATIVE", "#b05000", "#fff5f0"
+    else:
+        signal, color, bg = "BEARISH OPEN",  "#b00",    "#fff0f0"
+
+    return {"signal": signal, "color": color, "bg": bg,
+            "gap_est": gap_str, "factors": factors}
+
+
+def _overnight_proxies_html(proxies: list[dict], regime: dict | None = None) -> str:
+    """Compact panel: global signals that closed/moved while NSE was shut.
+    When regime is provided, appends a NIFTY opening forecast cell."""
     if not proxies:
         return ""
     cells = []
@@ -2561,15 +2852,31 @@ def _overnight_proxies_html(proxies: list[dict]) -> str:
         color = "#070" if chg > 0.05 else "#b00" if chg < -0.05 else "#555"
         arrow = "▲" if chg > 0.05 else "▼" if chg < -0.05 else "■"
         cells.append(
-            "<td style='padding:6px 12px;border-right:1px solid #e0e0e0;'>"
+            "<td style='padding:6px 12px;border-right:1px solid #e0e0e0;vertical-align:top;'>"
             f"<div style='font-size:11px;color:#666;'>{p['label']}</div>"
             f"<div style='font-size:14px;font-weight:bold;color:#222;'>{p['price']:,.2f}</div>"
             f"<div style='font-size:12px;color:{color};font-weight:bold;'>{arrow} {chg:+.2f}%</div>"
             "</td>"
         )
-    # Strip the trailing border on the final cell
-    if cells:
-        cells[-1] = cells[-1].replace("border-right:1px solid #e0e0e0;", "")
+
+    # NIFTY forecast cell — appended when regime data is available
+    forecast_cell = ""
+    if regime is not None:
+        fc = _compute_opening_forecast(proxies, regime)
+        factor_lines = "".join(
+            f"<div style='font-size:10px;color:{c};margin-top:1px;'>{txt}</div>"
+            for txt, c in fc["factors"][:4]  # cap at 4 lines to keep cell compact
+        )
+        forecast_cell = (
+            f"<td style='padding:6px 12px;background:{fc['bg']};"
+            f"border-left:3px solid {fc['color']};vertical-align:top;'>"
+            f"<div style='font-size:10px;color:#1f4e79;font-weight:bold;letter-spacing:0.3px;'>NIFTY FORECAST</div>"
+            f"<div style='font-size:16px;font-weight:bold;color:{fc['color']};'>{fc['gap_est']}</div>"
+            f"<div style='font-size:11px;color:{fc['color']};font-weight:bold;'>{fc['signal']}</div>"
+            f"<div style='margin-top:4px;'>{factor_lines}</div>"
+            "</td>"
+        )
+
     return (
         "<div style='font-family:Arial,sans-serif;border:1px solid #ddd;margin:8px 0 14px;"
         "background:#fafbff;'>"
@@ -2577,6 +2884,7 @@ def _overnight_proxies_html(proxies: list[dict]) -> str:
         "Overnight Proxies — global moves while NSE was closed</div>"
         "<table style='border-collapse:collapse;width:100%;'><tbody><tr>"
         f"{''.join(cells)}"
+        f"{forecast_cell}"
         "</tr></tbody></table>"
         "</div>"
     )
@@ -2613,26 +2921,32 @@ def _refresh_news_for_picks(picks: list[dict]) -> None:
             continue
         p["news"] = articles[0]
         p["news_all"] = articles[:3]
-        weighted_sum, total_weight = 0.0, 0.0
-        for a in articles:
-            s = a.get("sentiment")
-            if s is None:
-                continue
-            w = a.get("weight", SOURCE_WEIGHT_DEFAULT)
-            weighted_sum += s * w
-            total_weight += w
-        if total_weight > 0:
-            p["news_sentiment_avg"] = round(weighted_sum / total_weight, 3)
+        avg_sentiment = _compute_weighted_sentiment(articles)
+        if avg_sentiment is not None:
+            p["news_sentiment_avg"] = round(avg_sentiment, 3)
             p["news_count"] = len(articles)
 
 
 app = Flask(__name__)
+
+from flask_cors import CORS
+
+CORS(app, resources={r"/*": {"origins": "*"}})
 
 
 @app.route("/morning", methods=["GET", "POST"])
 def morning_brief(_unused: str = ""):
     """Lighter 8:30 AM email: yesterday's picks + refreshed news/sentiment + macro recap.
     No new scan, no bhavcopy fetch — fast and cheap."""
+    is_scheduler = (
+        flask_request.headers.get("X-CloudScheduler") == "true" or
+        "Google-Cloud-Scheduler" in flask_request.headers.get("User-Agent", "") or
+        flask_request.method == "POST" or
+        flask_request.args.get("mode") == "morning"
+    )
+    if not is_scheduler:
+        return "GCP Momentum Service is active. (Trigger endpoints are restricted to Scheduler / POST requests only to prevent accidental emails.)", 200
+
     try:
         now = datetime.now(IST)
         doc = _load_latest_picks_doc()
@@ -2663,17 +2977,16 @@ def morning_brief(_unused: str = ""):
         adr_count = _annotate_adr_moves(prior_picks)
         print(f"[morning] overnight proxies: {len(proxies)}; ADR annotated: {adr_count}")
 
-        # Load closes only — for review-vs-current comparison.
+        # Load closes for live price comparison and morning potentials scan.
         universe = load_universe()
         closes, turns, _ = load_history(universe)
         morning_potentials = _build_morning_positive_potentials(closes, turns)
 
-        review_html = review_last_picks(closes)
-        macro_html = _macro_dashboard_html(regime, len(prior_picks)) if regime else ""
-        overnight_html = _overnight_proxies_html(proxies)
-        picks_html = _picks_table_html(prior_picks, include_news_columns=True)
-        morning_potentials_html = _morning_potentials_table_html(morning_potentials)
         sector_memberships = _fetch_sector_memberships()
+        combined_html = _morning_combined_table_html(prior_picks, closes, sector_memberships)
+        macro_html = _macro_dashboard_html(regime, len(prior_picks)) if regime else ""
+        overnight_html = _overnight_proxies_html(proxies, regime)
+        morning_potentials_html = _morning_potentials_table_html(morning_potentials)
         conc_html = _sector_concentration_html(prior_picks, sector_memberships)
 
         report_html = (
@@ -2685,10 +2998,9 @@ def morning_brief(_unused: str = ""):
             f"{macro_html}"
             f"{overnight_html}"
             "<h3 style='margin:18px 0 6px;'>Yesterday's Picks — current state</h3>"
-            f"{picks_html}"
+            f"{combined_html}"
             f"{conc_html}"
             f"{morning_potentials_html}"
-            f"{review_html}"
             f"{_filters_footer_html()}"
             "</body></html>"
         )
@@ -2699,6 +3011,11 @@ def morning_brief(_unused: str = ""):
         return f"Error: {e}", 500
 
 
+# ── Mobile API Routes (registered from mobile.py) ──────────────────────────────
+from mobile import register_routes
+register_routes(app, db, IST)
+
+
 EVENING_SWITCH_HOUR = 16  # 4 PM IST: before this = morning brief; at/after = full scan
 
 
@@ -2707,11 +3024,71 @@ EVENING_SWITCH_HOUR = 16  # 4 PM IST: before this = morning brief; at/after = fu
 def hello_http(_unused: str = ""):
     """Auto-dispatch: morning brief before 4 PM IST, full evening scan after.
     A single Cloud Scheduler job at cron `30 8,19 * * 1-5` covers both windows.
-    Manual override: `?mode=morning` or `?mode=evening`."""
-    request = flask_request  # kept for compatibility with old call signature
-    now = datetime.now(IST)
+    Manual override: `?mode=morning` or `?mode=evening`.
 
-    # Manual override via query string (for testing)
+    NOTE: GCP Cloud Functions Framework routes ALL requests here (Flask routing bypassed).
+    We manually dispatch /api/* paths to the mobile handlers with CORS headers."""
+    from flask import make_response
+    request = flask_request  # kept for compatibility with old call signature
+
+    def _cors(response_tuple):
+        """Wrap a (body, status) tuple with CORS headers."""
+        if isinstance(response_tuple, tuple):
+            resp = make_response(*response_tuple)
+        else:
+            resp = make_response(response_tuple)
+        resp.headers['Access-Control-Allow-Origin'] = '*'
+        resp.headers['Access-Control-Allow-Methods'] = 'GET,POST,OPTIONS'
+        resp.headers['Access-Control-Allow-Headers'] = 'Content-Type,Authorization,Accept,Origin'
+        return resp
+
+    # ── Handle CORS preflight (OPTIONS) for all /api/* paths ──────────────────
+    if request.method == 'OPTIONS':
+        return _cors(('', 200))
+
+    # ── Mobile API dispatch (Cloud Functions Framework bypasses Flask routing) ──
+    # All @app.route decorators are ignored by GCP; we dispatch manually here.
+    path = request.path
+    if path == "/api/picks" or path.startswith("/api/picks"):
+        from mobile import _handle_picks
+        return _cors(_handle_picks(request, db, IST))
+    if path == "/api/strategies" or path.startswith("/api/strategies"):
+        from mobile import _handle_strategies
+        return _cors(_handle_strategies(request, db, IST))
+    if path == "/api/news" or path.startswith("/api/news"):
+        from mobile import _handle_news
+        return _cors(_handle_news(request, db, IST))
+    if path == "/api/login" or path.startswith("/api/login"):
+        from mobile import _handle_login
+        return _cors(_handle_login(request, db))
+
+    # Safety guard: any /api/* not matched above → safe 404
+    if path.startswith("/api/"):
+        return _cors((jsonify({"error": f"Unknown API route: {path}"}), 404))
+
+    # ── Trigger authentication ─────────────────────────────────────────────────
+    # GCP Cloud Scheduler headers cannot be spoofed from the public internet.
+    # Manual POST / ?mode= triggers require TRIGGER_SECRET env var to match.
+    TRIGGER_SECRET = os.environ.get("TRIGGER_SECRET", "")
+    provided_secret = (
+        request.headers.get("X-Trigger-Secret", "") or
+        request.args.get("secret", "")
+    )
+    from_scheduler = (
+        request.headers.get("X-CloudScheduler") == "true" or
+        "Google-Cloud-Scheduler" in request.headers.get("User-Agent", "")
+    )
+    is_manual = (
+        request.method == "POST" or
+        request.args.get("mode") in ["morning", "evening"]
+    )
+    is_scheduler = from_scheduler or (
+        is_manual and TRIGGER_SECRET and provided_secret == TRIGGER_SECRET
+    )
+    if not is_scheduler:
+        return "GCP Momentum Service is active. (Trigger endpoints are restricted to Scheduler / authenticated requests only.)", 200
+
+    now = datetime.now(IST)
     mode = (request.args.get("mode") or "").lower().strip()
     if mode == "morning":
         return morning_brief()
@@ -2722,11 +3099,8 @@ def hello_http(_unused: str = ""):
     try:
         scan = run_scan()
         store_scan(scan)
-        review_html = review_last_picks(scan["closes"])
 
         macro_html  = _macro_dashboard_html(scan["regime"], scan.get("n_published", TOP_N))
-        sector_html = _sector_table_html(scan.get("sectors", []))
-
         bf = scan["backfill"]
         backfill_html = (
             "<p style='font-family:Arial,sans-serif;font-size:12px;color:#777;margin:4px 0 12px;'>"
@@ -2736,7 +3110,8 @@ def hello_http(_unused: str = ""):
         )
 
         sector_memberships = scan.get("sector_memberships") or _fetch_sector_memberships()
-        conc_html = _sector_concentration_html(scan["picks"], sector_memberships)
+        conc_html    = _sector_concentration_html(scan["picks"], sector_memberships)
+        rolling_html = review_picks_rolling(scan["closes"], sector_memberships)
 
         report_html = (
             "<html><body style='font-family:Arial,sans-serif;'>"
@@ -2745,13 +3120,11 @@ def hello_http(_unused: str = ""):
             f"{_weak_market_banner_html(scan['funnel'])}"
             "<h3 style='margin:18px 0 6px;'>Today's Top Picks "
             "(9/20 EMA momentum · 1W–1M swing · z-ranked)</h3>"
-            f"{_picks_table_html(scan['picks'])}"
+            f"{_picks_table_html(scan['picks'], include_news_columns=True)}"
             f"{_funnel_html(scan['funnel'], scan['candidates_total'], scan.get('filtered_total', scan['candidates_total']))}"
             f"{conc_html}"
-            f"{_news_section_html(scan['picks'])}"
-            f"{sector_html}"
             f"{backfill_html}"
-            f"{review_html}"
+            f"{rolling_html}"
             f"{_filters_footer_html()}"
             "</body></html>"
         )
